@@ -21,9 +21,6 @@
   "main": "index.js",
   "type": "module",
   "types": "./types",
-  "dependencies": {
-    "bare-node-runtime": "^1.5.2"
-  },
   "scripts": {
     "build:types": "tsc",
     "lint": "standard",
@@ -57,5 +54,8 @@
       "bare.js",
       "tests/**/*.js"
     ]
+  },
+  "dependencies": {
+    "bare-wdk-runtime": "^3.0.2"
   }
 }

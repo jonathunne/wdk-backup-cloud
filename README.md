@@ -19,7 +19,7 @@ npm install @tetherto/wdk-backup-cloud
 | Platform | Cloud Target | Requirement |
 | -------- | ------------ | ----------- |
 | Any      | Google Drive | OAuth2 access token with `drive.appdata` scope |
-| iOS      | CloudKit     | CloudKit container + web auth token from your app |
+| iOS      | CloudKit     | CloudKit container + web auth token from your app, or your own `CloudKitDatabase` |
 
 **This SDK performs NO OAuth flows.** The caller supplies credentials.
 
@@ -71,6 +71,42 @@ const cloud = new CloudBackup(provider)
 await cloud.uploadEncryptedKey(encryptedKey)
 ```
 
+### CloudKit with your own transport
+
+By default `CloudKitProvider` reaches the private database over CloudKit Web Services. If your platform reaches CloudKit another way, for example through a native CloudKit API, pass a `database` instead. It only moves records; the provider still builds the payload, verifies every write by reading it back, retries reads and maps errors.
+
+```js
+import {
+  CloudAuthError,
+  CloudKitProvider,
+  CloudStorageError,
+  CloudUnavailableError
+} from '@tetherto/wdk-backup-cloud'
+
+const provider = new CloudKitProvider({
+  database: {
+    // Resolve null if the record does not exist.
+    lookupRecord: async (recordName, zoneName, desiredKeys) => { /* ... */ },
+    // Overwrite any existing record with the same name.
+    saveRecord: async (record, zoneName) => { /* ... */ },
+    // Succeed if the record no longer exists.
+    deleteRecord: async (record, zoneName) => { /* ... */ }
+  }
+})
+```
+
+Records use the CloudKit Web Services shape: `{ recordName, recordType, recordChangeTag?, fields: { name: { value } } }`.
+
+To report a failure, throw one of the package's errors:
+
+| Throw | When | Effect |
+| ----- | ---- | ------ |
+| `CloudAuthError` | The user is not signed in, or access is denied | Surfaced as `CloudAuthError`; reads are not retried |
+| `CloudUnavailableError` | CloudKit cannot be reached (offline, timeout, rate limited) | Reads are retried; then surfaced as `CloudUnavailableError` |
+| `CloudStorageError` | Any other failure, including an exceeded quota | Surfaced as `CloudStorageError` |
+
+Anything else thrown is surfaced as `CloudStorageError`.
+
 ---
 
 ## CloudKit setup (integrators)
@@ -83,6 +119,8 @@ await cloud.uploadEncryptedKey(encryptedKey)
 3. Deploy schema to production.
 4. Enable **CloudKit web services** and obtain an API token.
 5. Wire `getCloudKitAuth()` to return fresh `apiToken` + `webAuthToken` from your app's CloudKit sign-in flow.
+
+Steps 4 and 5 only apply to the default Web Services transport. CloudKit may refuse private database access to web auth tokens obtained natively (`CKFetchWebAuthTokenOperation`), failing with `ACCESS_DENIED` ("private db access disabled for this account"). If you hit this, pass your own `database` (see [CloudKit with your own transport](#cloudkit-with-your-own-transport)).
 
 ---
 
@@ -109,13 +147,14 @@ await cloud.uploadEncryptedKey(encryptedKey)
 
 | Field | Type | Notes |
 | ----- | ---- | ----- |
-| `containerIdentifier` | `string` | Required |
-| `environment` | `'development' \| 'production'` | Required |
+| `database` | `CloudKitDatabase` | Your own transport. When set, `containerIdentifier`, `environment`, `getCloudKitAuth` and `timeout` are not used |
+| `containerIdentifier` | `string` | Required without `database` |
+| `environment` | `'development' \| 'production'` | Required without `database` |
 | `zoneName` | `string` | Default: `_defaultZone` |
 | `recordName` | `string` | Default: `wallet_backup_key` |
 | `recordType` | `string` | Default: `WalletBackup` |
 | `cloudEmail` | `string` | Stored inside the backup record |
-| `getCloudKitAuth` | `() => Promise<CloudKitAuthContext>` | Required |
+| `getCloudKitAuth` | `() => Promise<CloudKitAuthContext>` | Required without `database` |
 | `maxSyncRetries` | `number` | Default: `10` |
 | `syncRetryDelayMs` | `number` | Default: `1000` |
 | `timeout` | `number` | Default: `30000` |

@@ -6,5 +6,8 @@ export type CloudProvider = import("./src/cloudBackup.js").CloudProvider;
 export type GoogleDriveConfig = import("./src/providers/googleDriveProvider.js").GoogleDriveConfig;
 export type CloudKitConfig = import("./src/providers/cloudKitProvider.js").CloudKitConfig;
 export type CloudKitAuthContext = import("./src/providers/cloudKitProvider.js").CloudKitAuthContext;
+export type CloudKitDatabase = import("./src/providers/cloudKitProvider.js").CloudKitDatabase;
+export type CloudKitRecord = import("./src/providers/cloudKitProvider.js").CloudKitRecord;
+export type CloudKitFieldValue = import("./src/providers/cloudKitProvider.js").CloudKitFieldValue;
 export type CloudErrorCode = import("./src/errors.js").CloudErrorCode;
 export { CloudAuthError, CloudStorageError, CloudUnavailableError, CloudValidationError } from "./src/errors.js";

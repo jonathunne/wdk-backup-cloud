@@ -177,6 +177,18 @@ describe('CloudKitProvider.upload with a database', () => {
     )
   })
 
+  it('throws a storage error if the stored key does not match after the write', async () => {
+    database.lookupRecord
+      .mockResolvedValueOnce(STORED_RECORD)
+      .mockResolvedValueOnce({ ...STORED_RECORD, fields: { ...STORED_RECORD.fields, encryptionKey: { value: 'previous_key' } } })
+
+    await expectError(
+      makeProvider().upload(ENCRYPTED_KEY),
+      CloudStorageError,
+      'CloudKit backup failed: stored key does not match after write'
+    )
+  })
+
   it('throws an auth error if the database reports that the user is not signed in', async () => {
     const cause = new CloudAuthError('not signed in')
     database.lookupRecord.mockRejectedValueOnce(cause)
@@ -290,6 +302,18 @@ describe('CloudKitProvider.download with a database', () => {
       'CloudKit user not signed in — Failed to read backup from CloudKit'
     )
     expect(database.lookupRecord).toHaveBeenCalledTimes(3)
+  })
+
+  it('throws a storage error if the database throws an unknown error while checking for the record', async () => {
+    database.lookupRecord
+      .mockResolvedValueOnce(STORED_RECORD)
+      .mockRejectedValueOnce(new Error('Native Failure'))
+
+    await expectError(
+      makeProvider().download(),
+      CloudStorageError,
+      'Failed to read backup from CloudKit: native failure'
+    )
   })
 
   it('throws a storage error if the stored record has an unexpected shape', async () => {

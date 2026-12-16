@@ -210,10 +210,15 @@ export class CloudKitProvider {
     }
 
     try {
-      const verified = await this._recordExists()
-      if (!verified) {
+      const record = await this._lookupRecord()
+      if (!record) {
         throw new CloudStorageError(
           'CloudKit backup failed: record not found after write'
+        )
+      }
+      if (this._recordToPayload(record).encryptionKey !== payload.encryptionKey) {
+        throw new CloudStorageError(
+          'CloudKit backup failed: stored key does not match after write'
         )
       }
       return payload
@@ -235,7 +240,12 @@ export class CloudKitProvider {
   async download () {
     await this._assertAvailable()
 
-    const exists = await this._recordExists()
+    let exists
+    try {
+      exists = await this._recordExists()
+    } catch (cause) {
+      throw this._mapError(cause, 'Failed to read backup from CloudKit')
+    }
     if (!exists) return null
 
     /** @type {unknown} */

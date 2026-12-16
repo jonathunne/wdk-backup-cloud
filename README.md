@@ -73,29 +73,82 @@ await cloud.uploadEncryptedKey(encryptedKey)
 
 ### CloudKit with your own transport
 
-By default `CloudKitProvider` reaches the private database over CloudKit Web Services. If your platform reaches CloudKit another way, for example through a native CloudKit API, pass a `database` instead. It only moves records; the provider still builds the payload, verifies every write by reading it back, retries reads and maps errors.
+By default `CloudKitProvider` reaches the private database over CloudKit Web Services. If your platform reaches CloudKit another way, for example through a native CloudKit API, pass a `database` instead. It only moves records; the provider still builds the payload, verifies every write by reading it back, retries reads and maps errors. The package itself stays pure JS.
+
+On iOS this is the recommended setup, since Web Services tokens may not get private database access (see [CloudKit setup](#cloudkit-setup-integrators)).
+
+`database` needs three functions:
+
+| Function | Must |
+| -------- | ---- |
+| `lookupRecord(recordName, zoneName, desiredKeys)` | Resolve the record, or `null` if it does not exist |
+| `saveRecord(record, zoneName)` | Overwrite any existing record with the same name |
+| `deleteRecord(record, zoneName)` | Delete the record, and succeed if it no longer exists |
+
+Records use the CloudKit Web Services shape: `{ recordName, recordType, recordChangeTag?, fields: { encryptionKey: { value }, savedAt: { value }, cloudEmail: { value } } }`. All three field values are strings. `recordChangeTag` is only used by the Web Services transport; your own transport can leave it out.
+
+#### Example: native CloudKit on iOS
+
+Native side (Swift), exposed to JS however your app bridges native code:
+
+```swift
+let db = CKContainer(identifier: "iCloud.com.example.app").privateCloudDatabase
+
+func recordID(_ name: String, _ zone: String) -> CKRecord.ID {
+  CKRecord.ID(recordName: name, zoneID: CKRecordZone.ID(zoneName: zone, ownerName: CKCurrentUserDefaultName))
+}
+
+// lookup: return the record's fields, or nil on .unknownItem
+let record = try await db.record(for: recordID(name, zone))
+
+// save: overwrite whatever is on the server
+let rec = CKRecord(recordType: type, recordID: recordID(name, zone))
+rec["encryptionKey"] = key; rec["savedAt"] = savedAt; rec["cloudEmail"] = email
+_ = try await db.modifyRecords(saving: [rec], deleting: [], savePolicy: .allKeys)
+
+// delete: treat .unknownItem as success
+try await db.deleteRecord(withID: recordID(name, zone))
+```
+
+On failure, reject with the `CKError` code name, for example `notAuthenticated`, `networkUnavailable` or `quotaExceeded`.
+
+JS side, where `CloudKitNative` is your bridge to the Swift functions:
 
 ```js
 import {
   CloudAuthError,
+  CloudBackup,
   CloudKitProvider,
   CloudStorageError,
   CloudUnavailableError
 } from '@tetherto/wdk-backup-cloud'
 
+const toCloudError = (e) => {
+  if (['notAuthenticated', 'permissionFailure'].includes(e.code)) return new CloudAuthError(e.message)
+  if (['networkUnavailable', 'networkFailure', 'serviceUnavailable', 'requestRateLimited', 'zoneBusy'].includes(e.code)) return new CloudUnavailableError(e.message)
+  return new CloudStorageError(e.message) // quotaExceeded and everything else
+}
+
+const wrap = (fn) => async (...args) => {
+  try {
+    return await fn(...args)
+  } catch (e) {
+    throw toCloudError(e)
+  }
+}
+
 const provider = new CloudKitProvider({
   database: {
-    // Resolve null if the record does not exist.
-    lookupRecord: async (recordName, zoneName, desiredKeys) => { /* ... */ },
-    // Overwrite any existing record with the same name.
-    saveRecord: async (record, zoneName) => { /* ... */ },
-    // Succeed if the record no longer exists.
-    deleteRecord: async (record, zoneName) => { /* ... */ }
+    lookupRecord: wrap((recordName, zoneName) => CloudKitNative.lookup(recordName, zoneName)),
+    saveRecord: wrap((record, zoneName) => CloudKitNative.save(record, zoneName)),
+    deleteRecord: wrap((record, zoneName) => CloudKitNative.delete(record.recordName, zoneName))
   }
 })
+
+const cloud = new CloudBackup(provider)
 ```
 
-Records use the CloudKit Web Services shape: `{ recordName, recordType, recordChangeTag?, fields: { name: { value } } }`.
+Use the same container and environment in the native code as in the CloudKit Dashboard.
 
 To report a failure, throw one of the package's errors:
 
@@ -117,10 +170,11 @@ Anything else thrown is surfaced as `CloudStorageError`.
    - `savedAt` (String)
    - `cloudEmail` (String)
 3. Deploy schema to production.
-4. Enable **CloudKit web services** and obtain an API token.
-5. Wire `getCloudKitAuth()` to return fresh `apiToken` + `webAuthToken` from your app's CloudKit sign-in flow.
+4. Then either:
+   - **Native transport (recommended on iOS):** implement the three `database` functions with native CloudKit. See [CloudKit with your own transport](#cloudkit-with-your-own-transport).
+   - **Web Services transport:** enable **CloudKit web services**, obtain an API token, and wire `getCloudKitAuth()` to return fresh `apiToken` + `webAuthToken` from your app's CloudKit sign-in flow.
 
-Steps 4 and 5 only apply to the default Web Services transport. CloudKit may refuse private database access to web auth tokens obtained natively (`CKFetchWebAuthTokenOperation`), failing with `ACCESS_DENIED` ("private db access disabled for this account"). If you hit this, pass your own `database` (see [CloudKit with your own transport](#cloudkit-with-your-own-transport)).
+CloudKit may refuse private database access to web auth tokens obtained natively (`CKFetchWebAuthTokenOperation`), failing with `ACCESS_DENIED` ("private db access disabled for this account"). This has been seen on accounts with Advanced Data Protection on, or with "Access iCloud Data on the Web" off. The native transport is not affected.
 
 ---
 

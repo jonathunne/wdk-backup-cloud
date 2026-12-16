@@ -20,10 +20,10 @@ the part that needs real migration work; almost everything else is a drop-in.
 
 | Aspect | Legacy (`…-react-native`) | New (`wdk-backup-cloud`) |
 | --- | --- | --- |
-| Runtime dependency | `react-native-cloud-storage` (native module) | None — uses global `fetch` |
+| Runtime dependency | `react-native-cloud-storage` (native module) | None — uses global `fetch`. On iOS the app can supply native CloudKit access instead (see §5.3) |
 | Apple backend | **iCloud Drive** file (`AppData` scope) | **CloudKit** private DB record |
 | Google backend | Google Drive `appDataFolder` (via native module) | Google Drive `appDataFolder` (via Drive REST API v3) |
-| Apple auth | Implicit (device/native) | Caller supplies `{ apiToken, webAuthToken }` via `getCloudKitAuth()` |
+| Apple auth | Implicit (device/native) | Native: the app's own CloudKit access via `database`. Web Services: caller supplies `{ apiToken, webAuthToken }` via `getCloudKitAuth()` |
 | Google auth | `accessToken` | `accessToken` **or** `getAccessToken()` callback |
 | `uploadEncryptedKey` | `(key, metadata)` | `(key)` — metadata argument removed |
 | Stored payload | `{ encryptionKey, savedAt, platform, version, cloudEmail }` | `{ encryptionKey, savedAt, cloudEmail }` |
@@ -102,10 +102,10 @@ import { CloudBackup, CloudKitProvider } from '@tetherto/wdk-backup-cloud'
 // Legacy read path — only needed during the transition window:
 import { CloudBackup as LegacyBackup, ICloudProvider } from '@tetherto/wdk-backup-cloud-react-native'
 
-async function migrateAppleBackupIfNeeded ({ getCloudKitAuth, containerIdentifier }) {
-  const cloud = new CloudBackup(
-    new CloudKitProvider({ containerIdentifier, environment: 'production', getCloudKitAuth })
-  )
+// `cloudKitConfig` is your CloudKitProvider config: `{ database }` for the
+// native transport, or the Web Services options (see §5.3).
+async function migrateAppleBackupIfNeeded (cloudKitConfig) {
+  const cloud = new CloudBackup(new CloudKitProvider(cloudKitConfig))
 
   // 1. Already migrated? Nothing to do.
   if (await cloud.exists()) return { migrated: false, reason: 'already-in-cloudkit' }
@@ -152,6 +152,21 @@ whether to re-introduce a marker or accept the removal. Note there is currently
 
 ### 5.3 iOS provider swap
 
+`CloudKitProvider` can reach CloudKit two ways. Use the native transport on iOS: CloudKit Web Services tokens may be refused private database access (see the [README](./README.md#cloudkit-setup-integrators)).
+
+**Native transport (recommended).** The app supplies three functions backed by native CloudKit. See the [README](./README.md#cloudkit-with-your-own-transport) for the Swift side and the error mapping.
+
+```diff
+- import { CloudBackup, ICloudProvider } from '@tetherto/wdk-backup-cloud-react-native'
+- const cloud = new CloudBackup(new ICloudProvider())
++ import { CloudBackup, CloudKitProvider } from '@tetherto/wdk-backup-cloud'
++ const cloud = new CloudBackup(new CloudKitProvider({
++   database: { lookupRecord, saveRecord, deleteRecord }
++ }))
+```
+
+**Web Services transport.**
+
 ```diff
 - import { CloudBackup, ICloudProvider } from '@tetherto/wdk-backup-cloud-react-native'
 - const cloud = new CloudBackup(new ICloudProvider())
@@ -170,9 +185,11 @@ whether to re-introduce a marker or accept the removal. Note there is currently
 Because the new package no longer bundles `react-native-cloud-storage`, RN apps
 may need native-side work depending on their setup:
 
-- **iOS / CloudKit:** wire up CloudKit sign-in to mint a **web auth token** (via
-  CloudKit JS or a native bridge), provision the **API token**, and deploy the
-  `WalletBackup` record type — none of this is handled by the SDK anymore.
+- **iOS / CloudKit:** deploy the `WalletBackup` record type, then either expose
+  native CloudKit lookup, save and delete through a bridge and pass them as
+  `database` (recommended), or mint a **web auth token** and provision an
+  **API token** for the Web Services transport. None of this is handled by the
+  SDK.
 - **Transition window:** if you implement the lazy write-through migration (§4),
   keep `react-native-cloud-storage` (or the old package) installed until
   migration is complete, since the new SDK can't read the legacy iCloud file.
@@ -188,19 +205,25 @@ may need native-side work depending on their setup:
 2. Create the record type (default `WalletBackup`, override via `recordType`)
    with String fields: `encryptionKey`, `savedAt`, `cloudEmail`.
 3. **Deploy the schema to production.**
-4. Enable **CloudKit web services** and obtain an API token.
-5. Implement CloudKit sign-in in the app and wire `getCloudKitAuth()` to return
-   fresh `{ apiToken, webAuthToken }` before each call.
+4. Then either:
+   - **Native transport (recommended):** implement `lookupRecord`, `saveRecord`
+     and `deleteRecord` with native CloudKit and pass them as `database`.
+     `saveRecord` must overwrite the existing record (e.g. `savePolicy: .allKeys`)
+     and `deleteRecord` must succeed if the record is already gone.
+   - **Web Services transport:** enable **CloudKit web services**, obtain an API
+     token, implement CloudKit sign-in in the app, and wire `getCloudKitAuth()`
+     to return fresh `{ apiToken, webAuthToken }` before each call.
 
 > This SDK performs **no** OAuth / sign-in flows for either Google or Apple —
-> the app owns credential management. If your migration needs silent re-auth to
-> write to CloudKit on the user's behalf, the sign-in work is a prerequisite.
+> the app owns credential management. With the Web Services transport, if your
+> migration needs silent re-auth to write to CloudKit on the user's behalf, the
+> sign-in work is a prerequisite.
 
 ---
 
 ## 8. Safety notes
 
-- Migration is idempotent — CloudKit writes use `forceUpdate`, so re-running is safe.
+- Migration is idempotent — CloudKit writes overwrite the existing record (`forceUpdate` over Web Services; your `saveRecord` must do the same with the native transport), so re-running is safe.
 - Never delete the legacy backup until the CloudKit write is verified.
 - Nothing is logged that contains the encrypted key or any auth token.
 

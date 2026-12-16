@@ -14,11 +14,14 @@
 
 /**
  * CloudKitProvider — stores the encrypted master key in the user's CloudKit
- * private database via CloudKit Web Services.
+ * private database.
  *
  * Design constraints:
  *  - Uses CloudKit private database records (not legacy iCloud Drive files).
- *  - Caller supplies CloudKit web auth via `getCloudKitAuth`.
+ *  - Pure JavaScript. By default it talks to CloudKit Web Services with
+ *    `fetch()`, authenticated by the caller via `getCloudKitAuth`. Callers that
+ *    reach CloudKit another way (e.g. a platform's native CloudKit API) pass a
+ *    {@link CloudKitDatabase} instead; the provider keeps the backup logic.
  *  - Payload mirrors `CloudEncryptionKeyFile`.
  *  - Never logs the encrypted key material or auth tokens.
  */
@@ -30,6 +33,7 @@ import {
   CloudValidationError
 } from '../errors.js'
 import { CloudHttpError } from '../http-error.js'
+import { CloudKitWebServicesDatabase } from './cloudKitWebServicesDatabase.js'
 
 /**
  * @typedef {import('../cloudBackup.js').CloudEncryptionKeyFile} CloudEncryptionKeyFile
@@ -38,7 +42,10 @@ import { CloudHttpError } from '../http-error.js'
 
 /**
  * CloudKit Web Services credentials supplied by the caller.
- * The app obtains these via CloudKit JS / native CloudKit sign-in.
+ *
+ * Only used by the default Web Services transport. Note that CloudKit may
+ * refuse private database access to web auth tokens obtained natively
+ * (`CKFetchWebAuthTokenOperation`); in that case pass a {@link CloudKitDatabase}.
  *
  * @typedef {Object} CloudKitAuthContext
  * @property {string} apiToken - API token from the CloudKit Dashboard (web services).
@@ -46,50 +53,72 @@ import { CloudHttpError } from '../http-error.js'
  */
 
 /**
+ * A CloudKit record field value.
+ *
+ * @typedef {Object} CloudKitFieldValue
+ * @property {string | number} [value] - The field value.
+ */
+
+/**
+ * A CloudKit record, in the shape used by CloudKit Web Services.
+ *
+ * @typedef {Object} CloudKitRecord
+ * @property {string} recordName - The record name.
+ * @property {string} recordType - The record type.
+ * @property {string} [recordChangeTag] - The server change tag, when the record was read from CloudKit.
+ * @property {Record<string, CloudKitFieldValue>} fields - The record fields.
+ */
+
+/**
+ * Access to the CloudKit private database, used by {@link CloudKitProvider}
+ * in place of its default Web Services transport.
+ *
+ * Implementations only move records; the provider handles the payload,
+ * read-back verification, retries and error mapping. To report a failure,
+ * throw one of the package's errors:
+ *  - {@link CloudAuthError} if the user is not signed in or access is denied;
+ *  - {@link CloudUnavailableError} if CloudKit cannot be reached (offline,
+ *    timeout, rate limited, service unavailable) — reads are retried;
+ *  - {@link CloudStorageError} for any other failure, including an exceeded quota.
+ * Any other thrown value is treated as a {@link CloudStorageError}.
+ *
+ * @typedef {Object} CloudKitDatabase
+ * @property {(recordName: string, zoneName: string, desiredKeys: string[]) => Promise<CloudKitRecord | null>} lookupRecord - Reads a record from the server, resolving `null` if it does not exist.
+ * @property {(record: CloudKitRecord, zoneName: string) => Promise<void>} saveRecord - Saves the record on the server, overwriting any existing record with the same name.
+ * @property {(record: CloudKitRecord, zoneName: string) => Promise<void>} deleteRecord - Deletes the record from the server; must succeed if it no longer exists.
+ */
+
+/**
  * Config for {@link CloudKitProvider}.
  *
+ * Set either `database`, or `containerIdentifier`, `environment` and
+ * `getCloudKitAuth` for the default Web Services transport.
+ *
  * @typedef {Object} CloudKitConfig
- * @property {string} containerIdentifier - CloudKit container identifier, e.g. `iCloud.com.example.app`.
- * @property {'development' | 'production'} environment - CloudKit environment.
+ * @property {CloudKitDatabase} [database] - Caller-supplied access to the CloudKit private database. When set, the Web Services options are ignored.
+ * @property {string} [containerIdentifier] - CloudKit container identifier, e.g. `iCloud.com.example.app`. Required without `database`.
+ * @property {'development' | 'production'} [environment] - CloudKit environment. Required without `database`.
+ * @property {() => Promise<CloudKitAuthContext>} [getCloudKitAuth] - Returns fresh CloudKit web auth credentials before each API call. Required without `database`.
  * @property {string} [zoneName] - Custom zone name. Default: `_defaultZone`.
  * @property {string} [recordName] - Stable record name for the backup. Default: `wallet_backup_key`.
  * @property {string} [recordType] - CloudKit record type. Default: `WalletBackup`.
  * @property {string} [cloudEmail] - The user's cloud email — stored inside the backup record for traceability.
- * @property {() => Promise<CloudKitAuthContext>} getCloudKitAuth - Returns fresh CloudKit web auth credentials before each API call.
  * @property {number} [maxSyncRetries] - Max number of record fetch retries during download. Default: `10`.
  * @property {number} [syncRetryDelayMs] - Delay in ms between fetch retries during download. Default: `1000`.
- * @property {number} [timeout] - Network timeout in milliseconds. Default: `30000`.
- */
-
-/**
- * @internal
- * @typedef {Object} CloudKitFieldValue
- * @property {string | number} [value]
- */
-
-/**
- * CloudKit record shape (subset of fields we care about).
- *
- * @internal
- * @typedef {Object} CloudKitRecord
- * @property {string} [recordName]
- * @property {string} [recordType]
- * @property {string} [recordChangeTag]
- * @property {string} [reason]
- * @property {Record<string, CloudKitFieldValue>} [fields]
+ * @property {number} [timeout] - Network timeout in milliseconds for the Web Services transport. Default: `30000`.
  */
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-const CLOUDKIT_API_BASE = 'https://api.apple-cloudkit.com/database/1'
 const DEFAULT_ZONE_NAME = '_defaultZone'
 const DEFAULT_RECORD_NAME = 'wallet_backup_key'
 const DEFAULT_RECORD_TYPE = 'WalletBackup'
 const DEFAULT_MAX_SYNC_RETRIES = 10
 const DEFAULT_SYNC_RETRY_DELAY_MS = 1000
 const DEFAULT_TIMEOUT_MS = 30000
+const ENVIRONMENTS = ['development', 'production']
 
 const BACKUP_FIELD_KEYS = ['encryptionKey', 'savedAt', 'cloudEmail']
 
@@ -103,13 +132,11 @@ const BACKUP_FIELD_KEYS = ['encryptionKey', 'savedAt', 'cloudEmail']
 export class CloudKitProvider {
   /**
    * @param {CloudKitConfig} config - Provider configuration.
-   * @throws {CloudValidationError} if `maxSyncRetries`, `syncRetryDelayMs`, or `timeout` are out of range.
+   * @throws {CloudValidationError} if `maxSyncRetries`, `syncRetryDelayMs`, or `timeout` are out of range,
+   *   if `database` does not implement {@link CloudKitDatabase}, or if `database` is not set and
+   *   `containerIdentifier`, `environment` or `getCloudKitAuth` is missing or invalid.
    */
   constructor (config) {
-    /** @private */
-    this._containerIdentifier = config.containerIdentifier
-    /** @private */
-    this._environment = config.environment
     /** @private */
     this._zoneName = config.zoneName ?? DEFAULT_ZONE_NAME
     /** @private */
@@ -119,15 +146,11 @@ export class CloudKitProvider {
     /** @private */
     this._cloudEmail = config.cloudEmail ?? ''
     /** @private */
-    this._getCloudKitAuth = config.getCloudKitAuth
-    /** @private */
-    this._fetchFn = globalThis.fetch.bind(globalThis)
-    /** @private */
     this._maxSyncRetries = config.maxSyncRetries ?? DEFAULT_MAX_SYNC_RETRIES
     /** @private */
     this._syncRetryDelayMs = config.syncRetryDelayMs ?? DEFAULT_SYNC_RETRY_DELAY_MS
-    /** @private */
-    this._timeoutMs = config.timeout ?? DEFAULT_TIMEOUT_MS
+
+    const timeout = config.timeout ?? DEFAULT_TIMEOUT_MS
 
     if (!Number.isInteger(this._maxSyncRetries) || this._maxSyncRetries < 1) {
       throw new CloudValidationError(
@@ -141,11 +164,19 @@ export class CloudKitProvider {
       )
     }
 
-    if (!Number.isFinite(this._timeoutMs) || this._timeoutMs <= 0) {
+    if (!Number.isFinite(timeout) || timeout <= 0) {
       throw new CloudValidationError(
         'CloudKitConfig.timeout must be a number greater than 0'
       )
     }
+
+    /**
+     * @private
+     * @type {CloudKitDatabase}
+     */
+    this._database = config.database !== undefined
+      ? CloudKitProvider._validateDatabase(config.database)
+      : CloudKitProvider._createWebServicesDatabase(config, timeout)
   }
 
   // -------------------------------------------------------------------------
@@ -179,10 +210,15 @@ export class CloudKitProvider {
     }
 
     try {
-      const verified = await this._recordExists()
-      if (!verified) {
+      const record = await this._lookupRecord()
+      if (!record) {
         throw new CloudStorageError(
           'CloudKit backup failed: record not found after write'
+        )
+      }
+      if (this._recordToPayload(record).encryptionKey !== payload.encryptionKey) {
+        throw new CloudStorageError(
+          'CloudKit backup failed: stored key does not match after write'
         )
       }
       return payload
@@ -204,7 +240,12 @@ export class CloudKitProvider {
   async download () {
     await this._assertAvailable()
 
-    const exists = await this._recordExists()
+    let exists
+    try {
+      exists = await this._recordExists()
+    } catch (cause) {
+      throw this._mapError(cause, 'Failed to read backup from CloudKit')
+    }
     if (!exists) return null
 
     /** @type {unknown} */
@@ -244,19 +285,12 @@ export class CloudKitProvider {
   async delete () {
     await this._assertAvailable()
 
-    const record = await this._lookupRecord()
-    if (!record) return
-
     try {
+      const record = await this._lookupRecord()
+      if (!record) return
+
       await this._deleteRecord(record)
     } catch (cause) {
-      if (
-        cause instanceof CloudStorageError ||
-        cause instanceof CloudAuthError ||
-        cause instanceof CloudUnavailableError
-      ) {
-        throw cause
-      }
       throw this._mapError(cause, 'Failed to delete backup from CloudKit')
     }
   }
@@ -292,101 +326,21 @@ export class CloudKitProvider {
   }
 
   // -------------------------------------------------------------------------
-  // CloudKit API helpers
+  // CloudKit record helpers
   // -------------------------------------------------------------------------
 
   /** @private */
-  _databaseUrl (path, apiToken) {
-    const base = `${CLOUDKIT_API_BASE}/${encodeURIComponent(this._containerIdentifier)}/${this._environment}/private/${path}`
-    return `${base}?ckAPIToken=${encodeURIComponent(apiToken)}`
-  }
-
-  /** @private */
-  _zoneId () {
-    return { zoneName: this._zoneName }
-  }
-
-  /** @private */
-  async _cloudKitRequest (path, auth, body, method = 'POST') {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), this._timeoutMs)
-
-    try {
-      return await this._fetchFn(this._databaseUrl(path, auth.apiToken), {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Apple-CloudKit-Web-Auth-Token': auth.webAuthToken
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal
-      })
-    } catch (cause) {
-      if (cause instanceof Error && cause.name === 'AbortError') {
-        throw new CloudHttpError('network timeout', null)
-      }
-      if (cause instanceof CloudHttpError) throw cause
-      throw new CloudHttpError(
-        cause instanceof Error ? cause.message : String(cause),
-        null
-      )
-    } finally {
-      clearTimeout(timeout)
-    }
-  }
-
-  /** @private */
   async _probeCloudKit () {
-    const auth = await this._getCloudKitAuth()
-    const response = await this._cloudKitRequest('records/lookup', auth, {
-      records: [
-        {
-          recordName: this._recordName,
-          desiredKeys: [...BACKUP_FIELD_KEYS]
-        }
-      ],
-      zoneID: this._zoneId()
-    })
-
-    if (response.status === 401 || response.status === 403) {
-      throw new CloudHttpError('unauthorized', response.status)
-    }
-
-    if (!response.ok) {
-      throw await this._httpError(response, 'CloudKit availability check failed')
-    }
+    await this._lookupRecord()
   }
 
   /** @private */
   async _lookupRecord () {
-    const auth = await this._getCloudKitAuth()
-    const response = await this._cloudKitRequest('records/lookup', auth, {
-      records: [
-        {
-          recordName: this._recordName,
-          desiredKeys: [...BACKUP_FIELD_KEYS]
-        }
-      ],
-      zoneID: this._zoneId()
-    })
-
-    if (response.status === 401 || response.status === 403) {
-      throw new CloudHttpError('unauthorized', response.status)
-    }
-
-    if (!response.ok) {
-      throw await this._httpError(response, 'CloudKit record lookup failed')
-    }
-
-    const body = await response.json()
-    const record = body.records?.[0]
-    if (!record || record.reason === 'RECORD_NOT_FOUND') {
-      return null
-    }
-    if (record.reason) {
-      throw new CloudHttpError(record.reason, null)
-    }
-    return record
+    return await this._database.lookupRecord(
+      this._recordName,
+      this._zoneName,
+      [...BACKUP_FIELD_KEYS]
+    )
   }
 
   /** @private */
@@ -397,81 +351,26 @@ export class CloudKitProvider {
 
   /** @private */
   async _saveRecord (payload) {
-    const auth = await this._getCloudKitAuth()
-    const response = await this._cloudKitRequest('records/modify', auth, {
-      operations: [
-        {
-          operationType: 'forceUpdate',
-          record: {
-            recordType: this._recordType,
-            recordName: this._recordName,
-            fields: {
-              encryptionKey: { value: payload.encryptionKey },
-              savedAt: { value: payload.savedAt },
-              cloudEmail: { value: payload.cloudEmail }
-            }
-          }
+    await this._database.saveRecord(
+      {
+        recordType: this._recordType,
+        recordName: this._recordName,
+        fields: {
+          encryptionKey: { value: payload.encryptionKey },
+          savedAt: { value: payload.savedAt },
+          cloudEmail: { value: payload.cloudEmail }
         }
-      ],
-      zoneID: this._zoneId()
-    })
-
-    if (response.status === 401 || response.status === 403) {
-      throw new CloudHttpError('unauthorized', response.status)
-    }
-
-    if (!response.ok) {
-      throw await this._httpError(response, 'CloudKit record save failed')
-    }
-
-    const body = await response.json()
-    const result = body.records?.[0]
-    if (result?.reason && result.reason !== 'RECORD_CHANGED') {
-      throw new CloudHttpError(result.reason, null)
-    }
+      },
+      this._zoneName
+    )
   }
 
   /** @private */
   async _deleteRecord (record) {
-    if (!record.recordChangeTag) {
-      throw new CloudStorageError(
-        'CloudKit record is missing recordChangeTag required for delete'
-      )
-    }
-
-    const auth = await this._getCloudKitAuth()
-    const response = await this._cloudKitRequest('records/modify', auth, {
-      operations: [
-        {
-          operationType: 'delete',
-          record: {
-            recordType: this._recordType,
-            recordName: this._recordName,
-            recordChangeTag: record.recordChangeTag
-          }
-        }
-      ],
-      zoneID: this._zoneId()
-    })
-
-    if (response.status === 404) return
-
-    if (response.status === 401 || response.status === 403) {
-      throw new CloudHttpError('unauthorized', response.status)
-    }
-
-    if (!response.ok) {
-      throw await this._httpError(response, 'CloudKit record delete failed')
-    }
-
-    // CloudKit reports per-operation failures as HTTP 200 with a `reason` on
-    // the record, so inspect the body (as _saveRecord does). A missing record
-    // is idempotent success; any other reason is a real failure.
-    const body = await response.json()
-    const result = body.records?.[0]
-    if (result?.reason && result.reason !== 'RECORD_NOT_FOUND') {
-      throw new CloudHttpError(result.reason, null)
-    }
+    await this._database.deleteRecord(
+      { ...record, recordType: this._recordType, recordName: this._recordName },
+      this._zoneName
+    )
   }
 
   /** @private */
@@ -498,25 +397,48 @@ export class CloudKitProvider {
     }
   }
 
-  /** @private */
-  async _httpError (response, context) {
-    let detail = ''
-    try {
-      const text = await response.text()
-      detail = text.slice(0, 200)
-    } catch {
-      detail = response.statusText
-    }
-    return new CloudHttpError(
-      `${response.status} ${context}: ${detail}`,
-      response.status,
-      detail
-    )
-  }
-
   // -------------------------------------------------------------------------
   // Private helpers
   // -------------------------------------------------------------------------
+
+  /** @private */
+  static _validateDatabase (database) {
+    const methods = ['lookupRecord', 'saveRecord', 'deleteRecord']
+    if (!database || methods.some((name) => typeof database[name] !== 'function')) {
+      throw new CloudValidationError(
+        'CloudKitConfig.database must implement lookupRecord, saveRecord and deleteRecord'
+      )
+    }
+    return database
+  }
+
+  /** @private */
+  static _createWebServicesDatabase (config, timeout) {
+    if (typeof config.containerIdentifier !== 'string' || config.containerIdentifier === '') {
+      throw new CloudValidationError(
+        'CloudKitConfig.containerIdentifier is required when CloudKitConfig.database is not set'
+      )
+    }
+
+    if (!ENVIRONMENTS.includes(config.environment)) {
+      throw new CloudValidationError(
+        "CloudKitConfig.environment must be 'development' or 'production' when CloudKitConfig.database is not set"
+      )
+    }
+
+    if (typeof config.getCloudKitAuth !== 'function') {
+      throw new CloudValidationError(
+        'CloudKitConfig.getCloudKitAuth is required when CloudKitConfig.database is not set'
+      )
+    }
+
+    return new CloudKitWebServicesDatabase({
+      containerIdentifier: config.containerIdentifier,
+      environment: config.environment,
+      getCloudKitAuth: config.getCloudKitAuth,
+      timeout
+    })
+  }
 
   /** @private */
   async _assertAvailable () {
@@ -541,7 +463,7 @@ export class CloudKitProvider {
     if (cause instanceof CloudHttpError) {
       return cause.status === 401 || cause.status === 403
     }
-    return false
+    return cause instanceof CloudAuthError
   }
 
   /** @private */
@@ -581,6 +503,19 @@ export class CloudKitProvider {
         )
       }
 
+      return new CloudStorageError(`${context}: ${cause.message}`, cause)
+    }
+
+    // Errors thrown by a caller-supplied CloudKitDatabase.
+    if (cause instanceof CloudAuthError) {
+      return new CloudAuthError(`CloudKit user not signed in — ${context}`, cause)
+    }
+
+    if (cause instanceof CloudUnavailableError) {
+      return new CloudUnavailableError(`CloudKit service unavailable — ${context}`, cause)
+    }
+
+    if (cause instanceof CloudStorageError) {
       return new CloudStorageError(`${context}: ${cause.message}`, cause)
     }
 

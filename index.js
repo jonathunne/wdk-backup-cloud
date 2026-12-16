@@ -22,6 +22,9 @@
  * @typedef {import('./src/providers/googleDriveProvider.js').GoogleDriveConfig} GoogleDriveConfig
  * @typedef {import('./src/providers/cloudKitProvider.js').CloudKitConfig} CloudKitConfig
  * @typedef {import('./src/providers/cloudKitProvider.js').CloudKitAuthContext} CloudKitAuthContext
+ * @typedef {import('./src/providers/cloudKitProvider.js').CloudKitDatabase} CloudKitDatabase
+ * @typedef {import('./src/providers/cloudKitProvider.js').CloudKitRecord} CloudKitRecord
+ * @typedef {import('./src/providers/cloudKitProvider.js').CloudKitFieldValue} CloudKitFieldValue
  * @typedef {import('./src/errors.js').CloudErrorCode} CloudErrorCode
  */
 

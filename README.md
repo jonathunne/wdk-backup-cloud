@@ -19,7 +19,7 @@ npm install @tetherto/wdk-backup-cloud
 | Platform | Cloud Target | Requirement |
 | -------- | ------------ | ----------- |
 | Any      | Google Drive | OAuth2 access token with `drive.appdata` scope |
-| iOS      | CloudKit     | CloudKit container + web auth token from your app |
+| iOS      | CloudKit     | CloudKit container + web auth token from your app, or your own `CloudKitDatabase` |
 
 **This SDK performs NO OAuth flows.** The caller supplies credentials.
 
@@ -71,6 +71,95 @@ const cloud = new CloudBackup(provider)
 await cloud.uploadEncryptedKey(encryptedKey)
 ```
 
+### CloudKit with your own transport
+
+By default `CloudKitProvider` reaches the private database over CloudKit Web Services. If your platform reaches CloudKit another way, for example through a native CloudKit API, pass a `database` instead. It only moves records; the provider still builds the payload, verifies every write by reading it back, retries reads and maps errors. The package itself stays pure JS.
+
+On iOS this is the recommended setup, since Web Services tokens may not get private database access (see [CloudKit setup](#cloudkit-setup-integrators)).
+
+`database` needs three functions:
+
+| Function | Must |
+| -------- | ---- |
+| `lookupRecord(recordName, zoneName, desiredKeys)` | Resolve the record, or `null` if it does not exist |
+| `saveRecord(record, zoneName)` | Overwrite any existing record with the same name |
+| `deleteRecord(record, zoneName)` | Delete the record, and succeed if it no longer exists |
+
+Records use the CloudKit Web Services shape: `{ recordName, recordType, recordChangeTag?, fields: { encryptionKey: { value }, savedAt: { value }, cloudEmail: { value } } }`. All three field values are strings. `recordChangeTag` is only used by the Web Services transport; your own transport can leave it out.
+
+#### Example: native CloudKit on iOS
+
+Native side (Swift), exposed to JS however your app bridges native code:
+
+```swift
+let db = CKContainer(identifier: "iCloud.com.example.app").privateCloudDatabase
+
+func recordID(_ name: String, _ zone: String) -> CKRecord.ID {
+  CKRecord.ID(recordName: name, zoneID: CKRecordZone.ID(zoneName: zone, ownerName: CKCurrentUserDefaultName))
+}
+
+// lookup: return the record's fields, or nil on .unknownItem
+let record = try await db.record(for: recordID(name, zone))
+
+// save: overwrite whatever is on the server
+let rec = CKRecord(recordType: type, recordID: recordID(name, zone))
+rec["encryptionKey"] = key; rec["savedAt"] = savedAt; rec["cloudEmail"] = email
+_ = try await db.modifyRecords(saving: [rec], deleting: [], savePolicy: .allKeys)
+
+// delete: treat .unknownItem as success
+try await db.deleteRecord(withID: recordID(name, zone))
+```
+
+On failure, reject with the `CKError` code name, for example `notAuthenticated`, `networkUnavailable` or `quotaExceeded`.
+
+JS side, where `CloudKitNative` is your bridge to the Swift functions:
+
+```js
+import {
+  CloudAuthError,
+  CloudBackup,
+  CloudKitProvider,
+  CloudStorageError,
+  CloudUnavailableError
+} from '@tetherto/wdk-backup-cloud'
+
+const toCloudError = (e) => {
+  if (['notAuthenticated', 'permissionFailure'].includes(e.code)) return new CloudAuthError(e.message)
+  if (['networkUnavailable', 'networkFailure', 'serviceUnavailable', 'requestRateLimited', 'zoneBusy'].includes(e.code)) return new CloudUnavailableError(e.message)
+  return new CloudStorageError(e.message) // quotaExceeded and everything else
+}
+
+const wrap = (fn) => async (...args) => {
+  try {
+    return await fn(...args)
+  } catch (e) {
+    throw toCloudError(e)
+  }
+}
+
+const provider = new CloudKitProvider({
+  database: {
+    lookupRecord: wrap((recordName, zoneName) => CloudKitNative.lookup(recordName, zoneName)),
+    saveRecord: wrap((record, zoneName) => CloudKitNative.save(record, zoneName)),
+    deleteRecord: wrap((record, zoneName) => CloudKitNative.delete(record.recordName, zoneName))
+  }
+})
+
+const cloud = new CloudBackup(provider)
+```
+
+Use the same container and environment in the native code as in the CloudKit Dashboard.
+
+To report a failure, throw one of the package's errors:
+
+| Throw | When | Effect |
+| ----- | ---- | ------ |
+| `CloudAuthError` | The user is not signed in, or access is denied | Surfaced as `CloudAuthError`; reads are not retried |
+| `CloudUnavailableError` | CloudKit cannot be reached (offline, timeout, rate limited) | Reads are retried; then surfaced as `CloudUnavailableError` |
+| `CloudStorageError` | Any other failure, including an exceeded quota | Surfaced as `CloudStorageError` |
+
+Anything else thrown is surfaced as `CloudStorageError`.
+
 ---
 
 ## CloudKit setup (integrators)
@@ -81,8 +170,11 @@ await cloud.uploadEncryptedKey(encryptedKey)
    - `savedAt` (String)
    - `cloudEmail` (String)
 3. Deploy schema to production.
-4. Enable **CloudKit web services** and obtain an API token.
-5. Wire `getCloudKitAuth()` to return fresh `apiToken` + `webAuthToken` from your app's CloudKit sign-in flow.
+4. Then either:
+   - **Native transport (recommended on iOS):** implement the three `database` functions with native CloudKit. See [CloudKit with your own transport](#cloudkit-with-your-own-transport).
+   - **Web Services transport:** enable **CloudKit web services**, obtain an API token, and wire `getCloudKitAuth()` to return fresh `apiToken` + `webAuthToken` from your app's CloudKit sign-in flow.
+
+CloudKit may refuse private database access to web auth tokens obtained natively (`CKFetchWebAuthTokenOperation`), failing with `ACCESS_DENIED` ("private db access disabled for this account"). This has been seen on accounts with Advanced Data Protection on, or with "Access iCloud Data on the Web" off. The native transport is not affected.
 
 ---
 
@@ -109,13 +201,14 @@ await cloud.uploadEncryptedKey(encryptedKey)
 
 | Field | Type | Notes |
 | ----- | ---- | ----- |
-| `containerIdentifier` | `string` | Required |
-| `environment` | `'development' \| 'production'` | Required |
+| `database` | `CloudKitDatabase` | Your own transport. When set, `containerIdentifier`, `environment`, `getCloudKitAuth` and `timeout` are not used |
+| `containerIdentifier` | `string` | Required without `database` |
+| `environment` | `'development' \| 'production'` | Required without `database` |
 | `zoneName` | `string` | Default: `_defaultZone` |
 | `recordName` | `string` | Default: `wallet_backup_key` |
 | `recordType` | `string` | Default: `WalletBackup` |
 | `cloudEmail` | `string` | Stored inside the backup record |
-| `getCloudKitAuth` | `() => Promise<CloudKitAuthContext>` | Required |
+| `getCloudKitAuth` | `() => Promise<CloudKitAuthContext>` | Required without `database` |
 | `maxSyncRetries` | `number` | Default: `10` |
 | `syncRetryDelayMs` | `number` | Default: `1000` |
 | `timeout` | `number` | Default: `30000` |
